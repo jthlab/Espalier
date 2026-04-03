@@ -10,8 +10,13 @@
 ##
 ############################
 
+from collections import namedtuple
+
 from Espalier import TreeOps
+from dendropy.calculate import treecompare
 import dendropy
+
+SPRMove = namedtuple('SPRMove', 'subtree_taxa source_parent_taxa destination_edge_taxa')
 
 def get_maf_4cut(ref_in,alt_in,plot=False):
 
@@ -409,11 +414,77 @@ def get_spr_dist(ref,alt):
     
     if ref.taxon_namespace is not alt.taxon_namespace:
         alt.taxon_namespace = ref.taxon_namespace
-        alt.reindex_subcomponent_taxa()
+        if hasattr(alt, 'reconstruct_taxon_namespace'):
+            alt.reconstruct_taxon_namespace()
+        else:
+            alt.reindex_subcomponent_taxa()
     maf = get_maf_4cut(ref,alt)
     spr_dist = len(maf) - 1
     
     return spr_dist
+
+
+def get_first_spr_move(ref,alt):
+
+    """
+
+        Compute the first rooted SPR move in an iterative MAF-derived edit path
+        from ref to alt.
+
+        Parameters:
+           ref (dendropy.Tree): input ref tree (T1)
+           alt (dendropy.Tree): input alt tree (T2)
+
+        Returns:
+           move (SPRMove or None): first SPR move, or None if ref and alt are
+               already topologically identical
+    """
+
+    ref, alt = _clone_tree_pair(ref, alt)
+    if _same_topology(ref, alt):
+        return None
+    move, _ = _get_next_spr_step(ref, alt)
+    return move
+
+
+def get_spr_path(ref,alt,return_trees=False):
+
+    """
+
+        Compute an iterative rooted SPR edit path from ref to alt.
+        The path is constructed by recomputing the MAF after each move and
+        applying the first cut subtree to its attachment edge in alt.
+
+        Parameters:
+           ref (dendropy.Tree): input ref tree (T1)
+           alt (dendropy.Tree): input alt tree (T2)
+
+        Optional keyword arguments:
+            return_trees (boolean): return the intermediate trees on the path
+                including both endpoints if True
+
+        Returns:
+           moves (list[SPRMove]): rooted SPR edits from ref to alt
+           trees (list[dendropy.Tree]): intermediate trees if return_trees=True
+    """
+
+    ref, alt = _clone_tree_pair(ref, alt)
+    current = ref.clone(depth=2)
+    trees = [current.clone(depth=2)]
+    moves = []
+    spr_dist = get_spr_dist(ref, alt)
+
+    for _ in range(spr_dist):
+        move, current = _get_next_spr_step(current, alt)
+        moves.append(move)
+        trees.append(current.clone(depth=2))
+
+    if not _same_topology(current, alt):
+        raise RuntimeError("Failed to construct SPR path that reaches target tree")
+
+    if return_trees:
+        return moves, trees
+    return moves
 
 
 def test_discordance(ref,alt):
@@ -435,6 +506,128 @@ def test_discordance(ref,alt):
     ref_bipartition_dict = ref.split_bitmask_edge_map #dictionary mapping split bitmasks (integers) to their corresponding edges through the Tree.split_bitmask_edge_map attribute
     discordant = _update_concordance(alt,ref_bipartition_dict)
     return discordant
+
+
+def _clone_tree_pair(ref,alt):
+
+    """
+        Clone tree pair and ensure trees share a taxon namespace.
+    """
+
+    ref = ref.clone(depth=2)
+    alt = alt.clone(depth=2)
+    if ref.taxon_namespace is not alt.taxon_namespace:
+        alt.taxon_namespace = ref.taxon_namespace
+        if hasattr(alt, 'reconstruct_taxon_namespace'):
+            alt.reconstruct_taxon_namespace()
+        else:
+            alt.reindex_subcomponent_taxa()
+    return ref, alt
+
+
+def _same_topology(ref,alt):
+
+    """
+        Return True if ref and alt have identical rooted topology.
+    """
+
+    ref, alt = _clone_tree_pair(ref, alt)
+    ref.encode_bipartitions()
+    alt.encode_bipartitions()
+    return treecompare.symmetric_difference(ref, alt) == 0
+
+
+def _node_taxa_set(node):
+
+    """
+        Get descendant taxa labels below node as a frozenset.
+    """
+
+    return frozenset([lf.taxon.label for lf in node.leaf_iter()])
+
+
+def _find_prune_edge(tree,subtree_taxa):
+
+    """
+        Find the edge in tree whose descendant taxa contain subtree_taxa.
+    """
+
+    for edge in tree.postorder_edge_iter():
+        edge_taxa = _node_taxa_set(edge.head_node)
+        if subtree_taxa.issubset(edge_taxa):
+            return edge
+    raise ValueError("Could not find subtree to prune in current tree")
+
+
+def _find_attachment_edge(rec_tree,guide_tree,subtree_taxa):
+
+    """
+        Find the edge in rec_tree equivalent to the subtree attachment edge in
+        guide_tree.
+    """
+
+    rectree_taxa = set([lf.taxon.label for lf in rec_tree.leaf_node_iter()])
+
+    for edge in guide_tree.postorder_edge_iter():
+        edge_taxa = set([lf.taxon.label for lf in edge.head_node.leaf_iter()])
+        if subtree_taxa.issubset(edge_taxa):
+            break
+    else:
+        raise ValueError("Could not find subtree attachment edge in guide tree")
+
+    if not edge.tail_node:
+        raise ValueError("Attachment edge has no parent node")
+
+    attachment_edge_taxa_set = set([lf.taxon.label for lf in edge.tail_node.leaf_iter()])
+    taxa_set_intersection = attachment_edge_taxa_set & rectree_taxa
+    while not taxa_set_intersection:
+        edge = edge.tail_node.edge
+        if not edge.tail_node:
+            raise ValueError("Could not find compatible attachment edge in current tree")
+        attachment_edge_taxa_set = set([lf.taxon.label for lf in edge.tail_node.leaf_iter()])
+        taxa_set_intersection = attachment_edge_taxa_set & rectree_taxa
+
+    for edge in rec_tree.postorder_edge_iter():
+        edge_taxa = set([lf.taxon.label for lf in edge.head_node.leaf_iter()])
+        if not taxa_set_intersection.difference(edge_taxa):
+            return edge
+
+    raise ValueError("Could not map guide-tree attachment edge into current tree")
+
+
+def _get_next_spr_step(current,target):
+
+    """
+        Apply the next iterative MAF-derived SPR move from current toward target.
+    """
+
+    from Espalier.Reconciler import attach_subtree
+
+    maf = get_maf_4cut(current, target)
+    if len(maf) <= 1:
+        raise ValueError("Current and target trees are already topologically identical")
+
+    subtree_taxa = frozenset([lf.taxon.label for lf in maf[0].leaf_node_iter()])
+    next_tree = current.clone(depth=2)
+    prune_edge = _find_prune_edge(next_tree, subtree_taxa)
+    source_parent_taxa = frozenset()
+    if prune_edge.tail_node:
+        source_parent_taxa = _node_taxa_set(prune_edge.tail_node)
+
+    prune_node = prune_edge.head_node
+    moved_subtree = TreeOps.extract_subtree(next_tree, prune_node)
+    next_tree.prune_subtree(prune_node, update_bipartitions=False, suppress_unifurcations=True)
+
+    attachment_edge = _find_attachment_edge(next_tree, target, subtree_taxa)
+    destination_edge_taxa = _node_taxa_set(attachment_edge.head_node)
+    next_tree = attach_subtree(next_tree, moved_subtree, target, attachment_edge)
+
+    move = SPRMove(
+        subtree_taxa=subtree_taxa,
+        source_parent_taxa=source_parent_taxa,
+        destination_edge_taxa=destination_edge_taxa,
+    )
+    return move, next_tree
 
 def plot_maf(maf):
         

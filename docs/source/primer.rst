@@ -169,6 +169,16 @@ This should likewise print:
 
 	SPR distance: 2
 
+If you want an explicit rooted SPR edit path instead of just the distance, Espalier also provides helpers for extracting an iterative MAF-derived path and the first edit in that path:
+::
+
+	moves, trees = MAF.get_spr_path(tree1,tree2,return_trees=True)
+	first_move = moves[0]
+	print("SPR path length: " + str(len(moves)))
+	print("First moved clade: " + str(sorted(first_move.subtree_taxa)))
+
+Here ``moves`` is a list of ``SPRMove`` named tuples and ``trees`` contains the intermediate trees on the path, including both endpoints.
+
 SPR distances can also be computed using the :ref:`commandline`.
 
 Tree reconciliation through MAFs
@@ -402,4 +412,3 @@ Automated breakpoint detection
 ******************************
 
 Coming soon! We are currently adding a feature to automatically detect recombination breakpoints. This feature will also partition alignments into recombination-free regions delimited by the identified breakpoints, which can be used to reconstruct local ML trees.
-
